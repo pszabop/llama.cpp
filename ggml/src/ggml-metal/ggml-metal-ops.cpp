@@ -4511,8 +4511,11 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_set_buffer  (enc, bid_src3, 1);
             ggml_metal_encoder_set_buffer  (enc, bid_idx,  2);
 
-            // one threadgroup per mask row: few long rows (decode at long context) want the widest threadgroup
+            // one threadgroup per mask row: few long rows (decode at long context) want the widest threadgroup,
+            // but no more threads than the row has chunks of 32 entries (short rows: a wide threadgroup only adds
+            // barrier cost, -0.6% decode t/s at short context)
             int nth = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline0), ne31*ne32*ne33 <= 64 ? 1024 : 256);
+            nth = std::min<int>(nth, GGML_PAD((ne30 + 31)/32, 32));
             nth = std::max(32, (nth/32)*32);
 
             ggml_metal_encoder_dispatch_threadgroups(enc, ne31, ne32, ne33, nth, 1, 1);

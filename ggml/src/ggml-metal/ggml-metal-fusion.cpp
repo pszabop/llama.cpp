@@ -877,11 +877,8 @@ static bool ggml_metal_fusion_check_moe_gate_up(
         return false;
     }
 
-    if (mode == GGML_METAL_FUSION_STRUCTURAL) {
-        return true;
-    }
-
-    // the token count is known only now: the matrix-vector path (small batches) is not fused
+    // the matrix-vector path (small batches, e.g. decode) is not fused: do not pack these nodes for the reorder
+    // either, the packing changes the concurrency of decode graphs (-2% decode t/s at short context on M5 Max)
     return ggml_metal_op_mul_mat_id_use_mm(gate, true);
 }
 
@@ -897,6 +894,12 @@ static bool ggml_metal_fusion_check_get_rows_indexer(
               ggml_metal_fusion_mode    mode) {
     GGML_UNUSED(fusion);
     GGML_UNUSED(mode);
+
+    // GGML_METAL_GET_ROWS_INDEXER_DISABLE=1: keep the gather + indexer separate
+    static const bool disabled = getenv("GGML_METAL_GET_ROWS_INDEXER_DISABLE") != nullptr;
+    if (disabled) {
+        return false;
+    }
 
     const ggml_tensor * gr = nodes[0];
     const ggml_tensor * li = nodes[1];
