@@ -31,12 +31,14 @@ static void ggt_dump(void) {
 static struct { char key[160]; double t; int n; } gmp_tab[GMP_MAX];
 static int gmp_n = 0;
 static int gmp_on = -1;
+static int gmp_skip = -1;
+static int gmp_g = 0;
 static void gmp_dump(void) {
     double tot = 0; for (int i = 0; i < gmp_n; ++i) tot += gmp_tab[i].t;
     // selection sort descending
     for (int i = 0; i < gmp_n; ++i) { int m = i; for (int j = i+1; j < gmp_n; ++j) if (gmp_tab[j].t > gmp_tab[m].t) m = j;
         if (m != i) { __typeof__(gmp_tab[0]) tmp = gmp_tab[i]; gmp_tab[i] = gmp_tab[m]; gmp_tab[m] = tmp; } }
-    fprintf(stderr, "\n==== GGML_METAL_PROF total GPU %.1f ms ====\n", tot*1e3);
+    fprintf(stderr, "\n==== GGML_METAL_PROF total GPU %.1f ms (big graphs %d, skipped %d) ====\n", tot*1e3, gmp_g, gmp_skip);
     const int gmp_top = getenv("GGML_METAL_PROF_N") ? atoi(getenv("GGML_METAL_PROF_N")) : 60;
     for (int i = 0; i < gmp_n && i < gmp_top; ++i)
         fprintf(stderr, "%7.1f ms %5.1f%% n=%6d  %s\n", gmp_tab[i].t*1e3, 100*gmp_tab[i].t/tot, gmp_tab[i].n, gmp_tab[i].key);
@@ -606,6 +608,9 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         if (gmp_on < 0) { gmp_on = getenv("GGML_METAL_PROF") != NULL; if (gmp_on) atexit(gmp_dump); }
         if (gmp_on) {
             if (ctx->cmd_buf_last) { [ctx->cmd_buf_last waitUntilCompleted]; }
+            // GGML_METAL_PROF_SKIP=N: do not count the first N graphs with > 1000 nodes (e.g. a llama-bench depth fill)
+            if (gmp_skip < 0) { gmp_skip = getenv("GGML_METAL_PROF_SKIP") ? atoi(getenv("GGML_METAL_PROF_SKIP")) : 0; }
+            if (gf->n_nodes > 1000) { gmp_g++; }
             for (int i0 = 0; i0 < gf->n_nodes; ) {
                 const int nf = ggml_metal_fusion_max(gf, i0);
                 const int i1 = MIN(i0 + nf, gf->n_nodes);
@@ -620,7 +625,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 [cmd_buf commit];
                 [cmd_buf waitUntilCompleted];
                 char key[160]; gmp_key(gf->nodes[i0], nf, key, sizeof(key));
-                gmp_add(key, cmd_buf.GPUEndTime - cmd_buf.GPUStartTime);
+                if (gmp_g > gmp_skip) gmp_add(key, cmd_buf.GPUEndTime - cmd_buf.GPUStartTime);
                 i0 = i1;
             }
             ctx->cmd_buf_last = nil;

@@ -499,7 +499,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexe
         ggml_metal_library_t lib,
         const ggml_tensor * op,
         ggml_type type_k,
-        bool rows) {
+        bool rows,
+        bool v2) {
     GGML_ASSERT(op->op == GGML_OP_LIGHTNING_INDEXER);
 
     char base[256];
@@ -507,7 +508,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexe
 
     const int16_t nh = op->src[0]->ne[1];
 
-    snprintf(base, 256, "kernel_lightning_indexer_%s", ggml_type_name(type_k));
+    snprintf(base, 256, "kernel_lightning_indexer%s_%s", v2 ? "_v2" : "", ggml_type_name(type_k));
     snprintf(name, 256, "%s_nh=%d%s", base, nh, rows ? "_rows" : "");
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
@@ -2085,6 +2086,26 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
     }
 
     GGML_UNUSED(op);
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_sparse_mma(
+        ggml_metal_library_t lib,
+        const ggml_tensor * op,
+        int c,
+        int nsg) {
+    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+
+    char name[256];
+
+    snprintf(name, 256, "kernel_flash_attn_ext_sparse_mma_%s_dk%d_dv%d_c%d_nsg%d",
+            ggml_type_name(op->src[1]->type), (int) op->src[1]->ne[0], (int) op->src[2]->ne[0], c, nsg);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
 
     return res;
 }

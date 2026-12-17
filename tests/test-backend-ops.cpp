@@ -15097,6 +15097,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_get_rows_indexer(t, 1024,  256, 4, 1));
         test_cases.emplace_back(new test_get_rows_indexer(t, 1024,  250, 4, 3));
         test_cases.emplace_back(new test_get_rows_indexer(t, 4096, 1027, 4, 17));
+        test_cases.emplace_back(new test_get_rows_indexer(t, 4096, 1027, 4, 100));
+        test_cases.emplace_back(new test_get_rows_indexer(t, 4096, 1027, 8, 33));
     }
     for (int64_t cols : {600, 8208, 32832, 65600}) {
         test_cases.emplace_back(new test_top_k_narrow({cols, 1, 1, 1}, 512));
@@ -15619,6 +15621,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // long-context decode: the index list is built from a 128k-entry mask row
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 131072, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 2048));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 131072, 3, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 2048));
+    // sparse batches with a head-shared mask and gqa 8 (Metal: sparse mma kernel, Qwen QSA prefill shapes)
+    for (ggml_type t : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1},  4096, 16, true, false, 0, 0, GGML_PREC_F32, t, t, {0, 1, 2, 3}, true, false, 256));
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1},  4096, 77, true, false, 0, 0, GGML_PREC_F32, t, t, {0, 1, 2, 3}, true, false, 300));
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, {8, 2},  4096, 33, true, false, 0, 0, GGML_PREC_F32, t, t, {0, 1, 2, 3}, true, false, 256));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {8, 1},  4096, 33, true, false, 0, 0, GGML_PREC_F32, t, t, {0, 1, 2, 3}, true, false, 256));
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 32768, 64, true, false, 0, 0, GGML_PREC_F32, t, t, {0, 1, 2, 3}, true, false, 2048));
+    }
     // single head with quantized K (MMQ on Vulkan)
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 1, 1}, 8192, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 512));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 1, 1}, 8192, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_1, GGML_TYPE_Q4_1, {0, 1, 2, 3}, true, false, 512));
@@ -16598,6 +16608,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         }
     }
 
+    // sparse prefill batches (Qwen QSA: 16 q heads, 2 KV heads, top-k 2048 + tail)
+    for (int64_t kv : {4096, 8192, 16384, 24576, 32768, 131072}) {
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 1024, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 2051));
+    }
+
     // Sparse flash attention (n_kv_max hint) decode across KV depths.
     // Shapes: 576/512 DeepSeek MLA, 512/512 DeepSeek-V4/GLM-5.2, 256/256 gqa12 Qwen QSA.
     for (int64_t kv : {4096, 16384, 32768}) {
@@ -16798,6 +16813,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // qwen4exp QSA decode: score every pooled key (n_kv/4) of the cache
     for (int64_t n_pool : {8208, 32832, 65600}) {
         test_cases.emplace_back(new test_get_rows_indexer(GGML_TYPE_Q8_0, 4*n_pool, n_pool, 4, 1));
+        test_cases.emplace_back(new test_get_rows_indexer(GGML_TYPE_Q8_0, 4*n_pool, n_pool, 4, 1024));
     }
     // qwen4exp QSA decode: one row of n_kv/4 pooled scores, top_k/4 pools
     for (auto cols : {8208, 32832, 65600}) {

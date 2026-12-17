@@ -1462,11 +1462,16 @@ static int ggml_metal_op_lightning_indexer_impl(ggml_metal_op_t ctx, ggml_tensor
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op), 5);
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(rows ? rows : k), 6);
 
+    // v2: (token, head) rows per tile, NB tokens per threadgroup, for batches (decode keeps v1, which is a bit faster
+    // with 1-3 tokens); both give bit-identical scores. GGML_METAL_LI_V2=0 -> always v1
+    static const bool v2_env = getenv("GGML_METAL_LI_V2") ? atoi(getenv("GGML_METAL_LI_V2")) != 0 : true;
+    const bool v2 = v2_env && q->ne[2] >= 8;
+
     const int nsg   = OP_LIGHTNING_INDEXER_NSG;
     const int nkptg = OP_LIGHTNING_INDEXER_NKPSG*nsg;
-    const int nbptg = OP_LIGHTNING_INDEXER_NBPTG;
+    const int nbptg = v2 ? OP_LIGHTNING_INDEXER_V2_NB : OP_LIGHTNING_INDEXER_NBPTG;
 
-    auto pipeline = ggml_metal_library_get_pipeline_lightning_indexer(ctx->lib, op, k->type, rows != nullptr);
+    auto pipeline = ggml_metal_library_get_pipeline_lightning_indexer(ctx->lib, op, k->type, rows != nullptr, v2);
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
     ggml_metal_encoder_dispatch_threadgroups(enc,
@@ -3597,6 +3602,33 @@ static bool ggml_metal_op_flash_attn_ext_use_tensor(const ggml_tensor * op, bool
     return ne11_attn % OP_FLASH_ATTN_EXT_TENSOR_NCPSG == 0;
 }
 
+// the sparse mma kernel: batches whose mask is shared by the 8 query heads of each KV head
+// (GGML_METAL_FA_SPARSE_MMA=0 disables it; it changes the summation order vs the vec kernel)
+static bool ggml_metal_op_flash_attn_ext_use_sparse_mma(const ggml_tensor * op) {
+    static const int env = getenv("GGML_METAL_FA_SPARSE_MMA") ? atoi(getenv("GGML_METAL_FA_SPARSE_MMA")) : 1;
+    if (env == 0) {
+        return false;
+    }
+
+    const ggml_tensor * q    = op->src[0];
+    const ggml_tensor * k    = op->src[1];
+    const ggml_tensor * v    = op->src[2];
+    const ggml_tensor * mask = op->src[3];
+
+    float max_bias      = 0.0f;
+    float logit_softcap = 0.0f;
+    memcpy(&max_bias,      ((const int32_t *) op->op_params) + 1, sizeof(float));
+    memcpy(&logit_softcap, ((const int32_t *) op->op_params) + 2, sizeof(float));
+
+    return mask != nullptr && op->src[4] == nullptr && op->src[5] == nullptr &&
+        q->ne[1] > 8 &&
+        mask->ne[2] == 1 && q->ne[2] == 8*k->ne[2] &&
+        max_bias == 0.0f && logit_softcap == 0.0f &&
+        k->type == v->type && (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_Q8_0) &&
+        k->ne[0] == v->ne[0] && (k->ne[0] == 128 || k->ne[0] == 256) &&
+        q->type == GGML_TYPE_F32 && q->nb[0] == sizeof(float) && q->nb[1] % 16 == 0 && q->nb[2] % 16 == 0;
+}
+
 // returns the n_kv_max hint if the sparse path is available for this op, or 0 otherwise
 // the mask (src[3]) remains the single source of truth: finite entries are the valid KV positions,
 // n_kv_max is only an upper bound on their number per mask row, used to size the index lists
@@ -3627,8 +3659,11 @@ static int ggml_metal_op_flash_attn_ext_n_kv_max_sparse(const ggml_tensor * op) 
 
     // the sparse path runs the vec kernels (one query row per simdgroup); when the index lists would cover
     // most of the KV anyway (e.g. prefill with n_kv <= top_k), the dense kernels with the mask are much faster
+    // the sparse mma kernel costs about as much as the dense kernel over 3x the list length (M5 Max, dk 256, q8_0)
     {
-        static const float r = getenv("GGML_METAL_FA_SPARSE_RATIO") ? atof(getenv("GGML_METAL_FA_SPARSE_RATIO")) : 0.1f;
+        static const float r_vec = getenv("GGML_METAL_FA_SPARSE_RATIO") ? atof(getenv("GGML_METAL_FA_SPARSE_RATIO")) : 0.1f;
+        static const float r_mma = getenv("GGML_METAL_FA_SPARSE_RATIO_MMA") ? atof(getenv("GGML_METAL_FA_SPARSE_RATIO_MMA")) : 0.3f;
+        const float r = ggml_metal_op_flash_attn_ext_use_sparse_mma(op) ? r_mma : r_vec;
         const int64_t n_kv = op->src[1]->ne[1];
         if (getenv("GGML_METAL_FA_DEBUG")) {
             fprintf(stderr, "FA sparse check: nq=%lld n_kv=%lld n_kv_max=%d mask=[%lld,%lld,%lld,%lld] q=[%lld,%lld,%lld] k=[%lld,%lld,%lld] -> %s\n", (long long) op->src[0]->ne[1], (long long) n_kv, n_kv_max,
@@ -4483,6 +4518,72 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_dispatch_threadgroups(enc, ne31, ne32, ne33, nth, 1, 1);
 
             need_sync = true;
+
+            // batches whose mask is shared by the heads of a KV group: one threadgroup per (query row, KV head) gathers
+            // the listed K/V rows once for the 8 heads of the group and uses simdgroup matrices
+            if (ggml_metal_op_flash_attn_ext_use_sparse_mma(op)) {
+                ggml_metal_op_concurrency_reset(ctx);
+
+                ggml_metal_kargs_flash_attn_ext_vec args = {
+                    /*.ne01          =*/ ne01,
+                    /*.ne02          =*/ ne02,
+                    /*.ne03          =*/ ne03,
+                    /*.nb01          =*/ nb01,
+                    /*.nb02          =*/ nb02,
+                    /*.nb03          =*/ nb03,
+                    /*.ne11          =*/ n_kv_max_padded,
+                    /*.ne_12_2       =*/ ne12,
+                    /*.ne_12_3       =*/ ne13,
+                    /*.ns10          =*/ 0,
+                    /*.nb11          =*/ nb11,
+                    /*.nb12          =*/ nb12,
+                    /*.nb13          =*/ nb13,
+                    /*.ns20          =*/ 0,
+                    /*.nb21          =*/ nb21,
+                    /*.nb22          =*/ nb22,
+                    /*.nb23          =*/ nb23,
+                    /*.ne31          =*/ ne31,
+                    /*.ne32          =*/ ne32,
+                    /*.ne33          =*/ ne33,
+                    /*.nb31          =*/ nb31,
+                    /*.nb32          =*/ nb32,
+                    /*.nb33          =*/ nb33,
+                    /*.ne1           =*/ ne1,
+                    /*.ne2           =*/ ne2,
+                    /*.ne3           =*/ ne3,
+                    /*.scale         =*/ scale,
+                    /*.max_bias      =*/ max_bias,
+                    /*.m0            =*/ 0.0f,
+                    /*.m1            =*/ 0.0f,
+                    /*.n_head_log2   =*/ 0,
+                    /*.logit_softcap =*/ logit_softcap,
+                    /*.n_kv_max_padded =*/ n_kv_max_padded,
+                };
+
+                // KV rows per step
+                static const int c   = getenv("GGML_METAL_SMMA_C")   ? atoi(getenv("GGML_METAL_SMMA_C"))   : 32;
+                static const int nsg = getenv("GGML_METAL_SMMA_NSG") ? atoi(getenv("GGML_METAL_SMMA_NSG")) : 4;
+                GGML_ASSERT((c == 32 && (nsg == 4 || nsg == 8)) || (c == 16 && nsg == 4));
+
+                auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_sparse_mma(lib, op, c, nsg);
+
+                // [C][DKV] half + partial scores [NSG*8/C][8][C] float, diag, idx, bias (see the kernel)
+                const size_t smem = GGML_PAD(c*ne00*sizeof(ggml_fp16_t) + ((nsg*8/c)*8*c + 64 + c + c)*sizeof(float), 16);
+
+                ggml_metal_encoder_set_pipeline(enc, pipeline);
+                ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+                ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
+                ggml_metal_encoder_set_buffer  (enc, bid_src1, 2);
+                ggml_metal_encoder_set_buffer  (enc, bid_src2, 3);
+                ggml_metal_encoder_set_buffer  (enc, bid_src3, 4);
+                ggml_metal_encoder_set_buffer  (enc, bid_idx,  5);
+                ggml_metal_encoder_set_buffer  (enc, bid_dst,  6);
+                ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+
+                ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne12, ne03, 32*nsg, 1, 1);
+
+                return 1;
+            }
         }
 
         if (has_kvpad) {
