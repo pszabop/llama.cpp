@@ -2,6 +2,7 @@
 #include "dequantize.h"
 
 constant bool    FC_mul_mm_bc_inp       [[function_constant(FC_MUL_MM + 0)]];
+constant int32_t FC_mul_mm_id_map0_ntile [[function_constant(FC_MUL_MM + 9)]];
 constant bool    FC_mul_mm_bc_out       [[function_constant(FC_MUL_MM + 1)]];
 constant short   FC_mul_mm_ne12         [[function_constant(FC_MUL_MM + 2)]];
 constant short   FC_mul_mm_ne13         [[function_constant(FC_MUL_MM + 3)]];
@@ -291,7 +292,7 @@ kernel void kernel_mul_mm_id_map0(
     // every slice is padded by one entry for the uniform dummy store of pass 2 - and emit the
     // entry tile descriptors of kernel_mul_mm_id: (expert, first entry, valid rows) per tile
     if (tpitg == 0) {
-        constexpr uint32_t NTILE = 32; // must match NR1 of kernel_mul_mm_id
+        const uint32_t NTILE = is_function_constant_defined(FC_mul_mm_id_map0_ntile) ? (uint32_t) FC_mul_mm_id_map0_ntile : 32; // must match NR1 of kernel_mul_mm_id
 
         uint32_t base = 0;
         uint32_t tile = 0;

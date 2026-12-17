@@ -53,7 +53,20 @@ void ggml_graph_optimize(struct ggml_cgraph * gf);
 // mat-mat vs mat-vec dispatch; used by both supports_op and ggml_metal_op_mul_mat*
 bool ggml_metal_op_mul_mat_use_fwht (const struct ggml_tensor * op, size_t max_tg_mem);
 bool ggml_metal_op_mul_mat_use_mm   (const struct ggml_tensor * op, bool has_simdgroup_mm);
+// W8A8 for q8_0 weights (GGML_METAL_W8A8=1): activations quantized to int8 per 32, int8 x int8 matmul2d
+// GGML_METAL_MMID_I8="nr0,nr1,sub" and GGML_METAL_MM_I8="nr0,nr1,ks,min_n" override the tiles
+struct ggml_metal_mmid_i8_cfg { int nr0, nr1, sub; };
+struct ggml_metal_mmid_i8_cfg ggml_metal_mmid_get_i8_cfg(void); // nr0 == 0 -> off
+bool ggml_metal_mmid_use_i8(const struct ggml_tensor * op);
+struct ggml_metal_mm_i8_cfg { int nr0, nr1, ks, min_n; };
+struct ggml_metal_mm_i8_cfg ggml_metal_mm_get_i8_cfg(const struct ggml_tensor * op); // nr0 == 0 -> off
+bool ggml_metal_mm_use_i8(const struct ggml_tensor * op);  // dense MUL_MAT W8A8
+size_t ggml_metal_op_mul_mat_extra_q8(const struct ggml_tensor * op);
+
 bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm);
+
+// GGML_METAL_GATE_UP_DISABLE: turn off the fused MoE gate+up+swiglu W8A8 GEMM (A/B testing)
+bool ggml_metal_fusion_moe_gate_up_disabled(void);
 
 bool ggml_metal_op_mul_mat_use_mma    (const struct ggml_tensor * op);
 bool ggml_metal_op_mul_mat_may_use_mma(const struct ggml_tensor * op); // graph structure only

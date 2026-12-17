@@ -1,3 +1,5 @@
+#include <cstdio>
+#include <cstdlib>
 #include "ggml-metal-common.h"
 #include "ggml-metal-fusion.h"
 
@@ -39,6 +41,76 @@ bool ggml_metal_op_mul_mat_use_mm(const struct ggml_tensor * op, bool has_simdgr
     return !ggml_is_transposed(op->src[0]) &&
            !ggml_is_transposed(op->src[1]) &&
            has_simdgroup_mm && ne11 > 8 && ne00 >= 32;
+}
+
+static bool ggml_metal_w8a8_on(void) {
+    static const bool on = getenv("GGML_METAL_W8A8") != nullptr && atoi(getenv("GGML_METAL_W8A8")) != 0;
+    return on;
+}
+
+ggml_metal_mmid_i8_cfg ggml_metal_mmid_get_i8_cfg(void) {
+    static ggml_metal_mmid_i8_cfg cfg = [] {
+        ggml_metal_mmid_i8_cfg c = { ggml_metal_w8a8_on() ? 128 : 0, 32, 16 };
+        const char * e = getenv("GGML_METAL_MMID_I8");
+        if (e) {
+            sscanf(e, "%d,%d,%d", &c.nr0, &c.nr1, &c.sub);
+        }
+        return c;
+    }();
+    return cfg;
+}
+
+bool ggml_metal_mmid_use_i8(const struct ggml_tensor * op) {
+    return ggml_metal_mmid_get_i8_cfg().nr0 > 0 &&
+        op->src[0]->type == GGML_TYPE_Q8_0 && op->src[1]->type == GGML_TYPE_F32 &&
+        op->src[0]->ne[0] % 32 == 0 && ggml_is_contiguous_rows(op->src[1]) && op->src[1]->nb[0] == sizeof(float);
+}
+
+ggml_metal_mm_i8_cfg ggml_metal_mm_get_i8_cfg(const struct ggml_tensor * op) {
+    static const ggml_metal_mm_i8_cfg ovr = [] {
+        ggml_metal_mm_i8_cfg c = { 0, 0, 0, 0 };
+        const char * e = getenv("GGML_METAL_MM_I8");
+        if (e) {
+            sscanf(e, "%d,%d,%d,%d", &c.nr0, &c.nr1, &c.ks, &c.min_n);
+        }
+        return c;
+    }();
+    if (ovr.nr0 > 0) {
+        return ovr;
+    }
+    if (!ggml_metal_w8a8_on()) {
+        return { 0, 0, 0, 0 };
+    }
+    // measured on M5 Max: 32x128 for wide matrices with many tokens, 32x64 otherwise; fp16 wins below 32 tokens
+    const bool big = op->src[1]->ne[1] >= 256 && op->src[0]->ne[1] >= 1024;
+    return { 32, big ? 128 : 64, 64, 32 };
+}
+
+// shape test only (no config): q8_0 x f32, plain 2D, K a multiple of 256
+static bool ggml_metal_mm_i8_shape_ok(const struct ggml_tensor * op) {
+    const ggml_tensor * a = op->src[0];
+    const ggml_tensor * b = op->src[1];
+    return a->type == GGML_TYPE_Q8_0 && b->type == GGML_TYPE_F32 && a->ne[0] % 256 == 0 &&
+        a->ne[2] == 1 && a->ne[3] == 1 && b->ne[2] == 1 && b->ne[3] == 1 &&
+        b->nb[0] == sizeof(float) && b->nb[1] % 16 == 0 && op->nb[1] == op->ne[0]*sizeof(float);
+}
+
+bool ggml_metal_mm_use_i8(const struct ggml_tensor * op) {
+    const ggml_metal_mm_i8_cfg cfg = ggml_metal_mm_get_i8_cfg(op);
+    return cfg.nr0 > 0 && op->src[1]->ne[1] >= cfg.min_n && op->src[0]->ne[0] % cfg.ks == 0 && ggml_metal_mm_i8_shape_ok(op);
+}
+
+size_t ggml_metal_op_mul_mat_extra_q8(const struct ggml_tensor * op) {
+    if (op->op != GGML_OP_MUL_MAT || !ggml_metal_mm_i8_shape_ok(op)) {
+        return 0;
+    }
+    const int64_t n = op->src[1]->ne[0]*op->src[1]->ne[1];
+    return GGML_PAD(n, 16) + GGML_PAD(n/32*(int64_t) sizeof(float), 16) + 512*sizeof(float); // + tail pad of the scales
+}
+
+bool ggml_metal_fusion_moe_gate_up_disabled(void) {
+    static const bool res = getenv("GGML_METAL_GATE_UP_DISABLE") != nullptr;
+    return res;
 }
 
 bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm) {

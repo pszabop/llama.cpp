@@ -821,6 +821,70 @@ static bool ggml_metal_fusion_check_mul_mat_add(
         (add->data == res->data || !ggml_metal_fusion_overlap(add, res));
 }
 
+// MUL_MAT_ID (gate) + MUL_MAT_ID (up) + SWIGLU: both projections share the activations and the expert ids, so the
+// tensor-API kernels (fp16 and W8A8) run them as one GEMM (gate and up rows staged side by side) and writes silu(gate)*up directly.
+// not an elision chain (up does not read gate), so the use counts are checked here (unsafe = true)
+static bool ggml_metal_fusion_check_moe_gate_up(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(fusion);
+
+    const ggml_tensor * glu = nodes[2];
+
+    if (glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) != 0) {
+        return false;
+    }
+
+    // swiglu_split(gate, up): src0 = gate, src1 = up; the two mul_mat_id may come in either order
+    const ggml_tensor * gate = glu->src[0];
+    const ggml_tensor * up   = glu->src[1];
+
+    if (!((gate == nodes[0] && up == nodes[1]) || (gate == nodes[1] && up == nodes[0]))) {
+        return false;
+    }
+
+    for (int j = 0; j < 2; ++j) {
+        if (!ggml_node_has_n_uses(gf, node_idxs[idx + j], 1)) {
+            return false;
+        }
+        if (ggml_get_src_scale(nodes[j], 0) != nullptr) {
+            return false;
+        }
+    }
+
+    if (gate->src[1] != up->src[1] || gate->src[2] != up->src[2]) {
+        return false;
+    }
+
+    const ggml_tensor * wg = gate->src[0];
+    const ggml_tensor * wu = up->src[0];
+
+    if (wg->type != wu->type || !ggml_are_same_shape(wg, wu) || !ggml_are_same_stride(wg, wu)) {
+        return false;
+    }
+
+    if (glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu) || !ggml_are_same_shape(glu, gate) ||
+        !ggml_is_contiguous(gate) || !ggml_is_contiguous(up)) {
+        return false;
+    }
+
+    // the encoder fuses only into the tensor-API kernels and declines otherwise (e.g. no tensor support, f32 precision)
+    if (ggml_metal_fusion_moe_gate_up_disabled()) {
+        return false;
+    }
+
+    if (mode == GGML_METAL_FUSION_STRUCTURAL) {
+        return true;
+    }
+
+    // the token count is known only now: the matrix-vector path (small batches) is not fused
+    return ggml_metal_op_mul_mat_id_use_mm(gate, true);
+}
+
 // ---- patterns ------------------------------------------------------------
 
 static const std::vector<ggml_op> ops_norm_mul         = { GGML_OP_NORM, GGML_OP_MUL };
@@ -872,6 +936,8 @@ static const std::vector<ggml_op> ops_moe_reduce_8 = {
 
 static const std::vector<ggml_op> ops_mul_mat_add = { GGML_OP_MUL_MAT, GGML_OP_ADD };
 
+static const std::vector<ggml_op> ops_moe_gate_up = { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU };
+
 static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_NORM_MUL,     ops_norm_mul,         {}, false, ggml_metal_fusion_check_norm },
     { GGML_METAL_FUSION_NORM_MUL_ADD, ops_norm_mul_add,     {}, false, ggml_metal_fusion_check_norm },
@@ -921,6 +987,8 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_SSM_CONV_SILU, ops_ssm_conv_silu, {}, false, ggml_metal_fusion_check_ssm_conv_silu },
 
     { GGML_METAL_FUSION_MUL_MAT_ADD, ops_mul_mat_add, {}, false, ggml_metal_fusion_check_mul_mat_add },
+
+    { GGML_METAL_FUSION_MOE_GATE_UP, ops_moe_gate_up, {}, true, ggml_metal_fusion_check_moe_gate_up },
 };
 
 // ---- alloc deps -----------------------------------------------------------

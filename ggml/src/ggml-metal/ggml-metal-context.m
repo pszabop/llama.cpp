@@ -12,6 +12,45 @@
 
 #import <Metal/Metal.h>
 
+
+// ---- per-graph GPU busy time (GGML_METAL_GPUTIME=1): sum of command buffer GPU durations, printed at exit
+#define GGT_MAX 8192
+static uint64_t ggt_ns[GGT_MAX];
+static int      ggt_nn[GGT_MAX];
+static int      ggt_n  = 0;
+static int      ggt_on = -1;
+static void ggt_dump(void) {
+    fprintf(stderr, "\n==== GGML_METAL_GPUTIME (graph: nodes gpu_ms) ====\n");
+    for (int i = 0; i < ggt_n && i < GGT_MAX; ++i) {
+        if (ggt_nn[i] > 1000) fprintf(stderr, "graph %d: %d %.2f\n", i, ggt_nn[i], ggt_ns[i]*1e-6);
+    }
+}
+
+// ---- crude per-op GPU profiler (GGML_METAL_PROF=1): one command buffer per fusion group, GPU time summed by key
+#define GMP_MAX 4096
+static struct { char key[160]; double t; int n; } gmp_tab[GMP_MAX];
+static int gmp_n = 0;
+static int gmp_on = -1;
+static void gmp_dump(void) {
+    double tot = 0; for (int i = 0; i < gmp_n; ++i) tot += gmp_tab[i].t;
+    // selection sort descending
+    for (int i = 0; i < gmp_n; ++i) { int m = i; for (int j = i+1; j < gmp_n; ++j) if (gmp_tab[j].t > gmp_tab[m].t) m = j;
+        if (m != i) { __typeof__(gmp_tab[0]) tmp = gmp_tab[i]; gmp_tab[i] = gmp_tab[m]; gmp_tab[m] = tmp; } }
+    fprintf(stderr, "\n==== GGML_METAL_PROF total GPU %.1f ms ====\n", tot*1e3);
+    for (int i = 0; i < gmp_n && i < 60; ++i)
+        fprintf(stderr, "%7.1f ms %5.1f%% n=%6d  %s\n", gmp_tab[i].t*1e3, 100*gmp_tab[i].t/tot, gmp_tab[i].n, gmp_tab[i].key);
+}
+static void gmp_add(const char * key, double t) {
+    for (int i = 0; i < gmp_n; ++i) if (strcmp(gmp_tab[i].key, key) == 0) { gmp_tab[i].t += t; gmp_tab[i].n++; return; }
+    if (gmp_n < GMP_MAX) { snprintf(gmp_tab[gmp_n].key, 160, "%s", key); gmp_tab[gmp_n].t = t; gmp_tab[gmp_n].n = 1; gmp_n++; }
+}
+static void gmp_key(const struct ggml_tensor * t, int nf, char * buf, size_t n) {
+    const struct ggml_tensor * a = t->src[0], * b = t->src[1];
+    int o = snprintf(buf, n, "%s%s", ggml_op_desc(t), nf > 1 ? "+fused" : "");
+    if (a) o += snprintf(buf+o, n-o, " a=%s[%lld,%lld,%lld,%lld]", ggml_type_name(a->type), (long long)a->ne[0], (long long)a->ne[1], (long long)a->ne[2], (long long)a->ne[3]);
+    if (b && o < (int)n) o += snprintf(buf+o, n-o, " b=%s[%lld,%lld,%lld]", ggml_type_name(b->type), (long long)b->ne[0], (long long)b->ne[1], (long long)b->ne[2]);
+}
+
 #undef MIN
 #undef MAX
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -563,9 +602,37 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         // short-hand
         id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
 
+        if (gmp_on < 0) { gmp_on = getenv("GGML_METAL_PROF") != NULL; if (gmp_on) atexit(gmp_dump); }
+        if (gmp_on) {
+            if (ctx->cmd_buf_last) { [ctx->cmd_buf_last waitUntilCompleted]; }
+            for (int i0 = 0; i0 < gf->n_nodes; ) {
+                const int nf = ggml_metal_fusion_max(gf, i0);
+                const int i1 = MIN(i0 + nf, gf->n_nodes);
+                id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
+                ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cmd_buf, gf, ctx->finfo, i0, i1, false, false, ctx->debug_graph);
+                for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
+                    const int res = ggml_metal_op_encode(ctx_op, idx);
+                    if (res == 0) break;
+                    idx += res - 1;
+                }
+                ggml_metal_op_free(ctx_op);
+                [cmd_buf commit];
+                [cmd_buf waitUntilCompleted];
+                char key[160]; gmp_key(gf->nodes[i0], nf, key, sizeof(key));
+                gmp_add(key, cmd_buf.GPUEndTime - cmd_buf.GPUStartTime);
+                i0 = i1;
+            }
+            ctx->cmd_buf_last = nil;
+            return GGML_STATUS_SUCCESS;
+        }
+
         // with one command buffer thread (the default), encode the graph in chunks and commit each chunk as soon as it
         // is encoded, so the GPU runs a chunk while the next one is encoded. the path below lets the GPU wait while the
         // last 90% of the nodes are encoded. the abort callback and the capture keep the path below
+        if (ggt_on < 0) { ggt_on = getenv("GGML_METAL_GPUTIME") != NULL; if (ggt_on) atexit(ggt_dump); }
+        const int ggt_id = ggt_on ? ggt_n++ : -1;
+        if (ggt_on && ggt_id < GGT_MAX) ggt_nn[ggt_id] = gf->n_nodes;
+
         if (n_cb == 1 && ctx->abort_callback == NULL && !use_capture) {
             const int n_nodes_chunk = 256;
 
@@ -594,6 +661,12 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 }
 
                 ggml_metal_op_free(ctx_op);
+
+                if (ggt_id >= 0 && ggt_id < GGT_MAX) {
+                    [cmd_buf addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+                        __atomic_fetch_add(&ggt_ns[ggt_id], (uint64_t)((cb.GPUEndTime - cb.GPUStartTime)*1e9), __ATOMIC_RELAXED);
+                    }];
+                }
 
                 [cmd_buf commit];
 

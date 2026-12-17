@@ -631,6 +631,15 @@ typedef struct {
 } ggml_metal_kargs_mul_mm_id;
 
 typedef struct {
+    int32_t  ne10;
+    int32_t  ne11;
+    int32_t  ne12;
+    uint64_t nb11;
+    uint64_t nb12;
+    int32_t  tr;   // scales as [K/32][rows] instead of [rows][K/32]
+} ggml_metal_kargs_mmid_quant_q8;
+
+typedef struct {
     int32_t  nei0;
     int32_t  nei1;
     uint64_t nbi1;

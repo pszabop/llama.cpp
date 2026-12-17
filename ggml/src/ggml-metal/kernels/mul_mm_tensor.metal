@@ -10,6 +10,7 @@ constant short   FC_mul_mm_ne13         [[function_constant(FC_MUL_MM + 3)]];
 constant short   FC_mul_mm_r2           [[function_constant(FC_MUL_MM + 4)]];
 constant short   FC_mul_mm_r3           [[function_constant(FC_MUL_MM + 5)]];
 constant int32_t FC_mul_mm_id_map0_ne02 [[function_constant(FC_MUL_MM + 7)]];
+constant bool    FC_mul_mm_id_glu       [[function_constant(FC_MUL_MM + 10)]];
 
 // each block_q contains 16*nl weights
 template<
@@ -160,6 +161,7 @@ kernel void kernel_mul_mm_id_tensor(
         device const char * htpe,
         device const char * hids,
         device       char * dst,
+        device const char * src0b, // up weights when FC_mul_mm_id_glu (src0 = gate)
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]],
@@ -184,8 +186,12 @@ kernel void kernel_mul_mm_id_tensor(
 
     threadgroup float * sc = (threadgroup float *)(shmem);
 
+    // fused gate + up + swiglu: rows [0, NR0/2) of the A tile are gate rows, [NR0/2, NR0) the same up rows
+    const bool glu = is_function_constant_defined(FC_mul_mm_id_glu) && FC_mul_mm_id_glu;
+    const short NRO = glu ? NR0/2 : NR0; // output rows per tile
+
     const int tile = tgpig.x; // entry tile, described by the prepass
-    const int r0   = tgpig.y*NR0;
+    const int r0   = tgpig.y*NRO;
 
     device const uint32_t * tpe_u32 = (device const uint32_t *) (htpe);
     device const int32_t  * ids_i32 = (device const int32_t  *) (hids);
@@ -203,10 +209,13 @@ kernel void kernel_mul_mm_id_tensor(
     const short nr1 = (short) ((tpe_u32[1 + 3*tile + 2] < NR1) ? tpe_u32[1 + 3*tile + 2] : NR1);
 
     // if this block is of 64x32 shape or smaller
-    const short nr0 = (args.ne0 - r0 < NR0) ? (args.ne0 - r0) : NR0;
+    const short nr0 = (args.ne0 - r0 < NRO) ? (args.ne0 - r0) : NRO;
 
     // a thread shouldn't load data outside of the matrix
-    const short lr0 = ((short)tiitg/NL0) < nr0 ? ((short)tiitg/NL0) : nr0 - 1; // 0 .. 63
+    const short ar0 = (short)tiitg/NL0;                 // A tile row 0 .. 63
+    const bool  ahi = glu && ar0 >= NRO;
+    const short ar1 = ahi ? ar0 - NRO : ar0;
+    const short lr0 = ar1 < nr0 ? ar1 : nr0 - 1;
 
     const short il0 = (tiitg % NL0);
 
@@ -240,7 +249,7 @@ kernel void kernel_mul_mm_id_tensor(
     const short i11 = (id % args.ne20) % args.ne11;
     const int   i12 = (id / args.ne20);
 
-    device const block_q * x = (device const block_q *)(src0 + args.nb01*(r0 + lr0) + offset0) + offset1;
+    device const block_q * x = (device const block_q *)((ahi ? src0b : src0) + args.nb01*(r0 + lr0) + offset0) + offset1;
 
     device const T1 * y = (device const T1 *)(src1
         + args.nb13*i13
@@ -356,6 +365,21 @@ kernel void kernel_mul_mm_id_tensor(
 
         threadgroup float  * C  = (threadgroup float  *) shmem + j*NR0;
         threadgroup float4 * C4 = (threadgroup float4 *) C;
+
+        if (glu) {
+            threadgroup float4 * U4 = (threadgroup float4 *) (C + NRO);
+            int i = tiisg;
+            for (; i < nr0/4; i += 32) {
+                const float4 g = *(C4 + i);
+                *(D4 + i) = (g / (1.0f + exp(-g))) * *(U4 + i);
+            }
+            i = (4*(nr0/4)) + tiisg;
+            for (; i < nr0; i += 32) {
+                const float g = *(C + i);
+                *(D + i) = (g / (1.0f + exp(-g))) * *(C + NRO + i);
+            }
+            continue;
+        }
 
         int i = tiisg;
         for (; i < nr0/4; i += 32) {
@@ -539,5 +563,408 @@ template [[host_name("kernel_mul_mm_id_tensor_iq1_m_f16")]]   kernel mul_mm_id_t
 template [[host_name("kernel_mul_mm_id_tensor_iq4_nl_f16")]]  kernel mul_mm_id_tensor_t kernel_mul_mm_id_tensor<half, half, block_iq4_nl,  2,     dequantize_iq4_nl,  float, half>;
 template [[host_name("kernel_mul_mm_id_tensor_iq4_xs_f16")]]  kernel mul_mm_id_tensor_t kernel_mul_mm_id_tensor<half, half, block_iq4_xs,  QK_NL, dequantize_iq4_xs,  float, half>;
 template [[host_name("kernel_mul_mm_id_tensor_tq2_0_f16")]]   kernel mul_mm_id_tensor_t kernel_mul_mm_id_tensor<half, half, block_tq2_0,   QK_NL, dequantize_tq2_0,   float, half>;
+
+
+
+// ---------------------------------------------------------------------------------------------
+// W8A8 MoE path (M5): activations quantized to int8 with a float scale per 32 (kernel_mmid_quant_q8),
+// q8_0 weights used as int8 directly, int8 x int8 -> int32 matmul2d per 32-wide K block,
+// rescaled by d_w[row]*d_a[entry] into a float accumulator.
+
+kernel void kernel_mmid_quant_q8(
+        constant ggml_metal_kargs_mmid_quant_q8 & args,
+        device const char * src1,
+        device       char * dq,
+        device       float * ds,
+        uint gid[[thread_position_in_grid]]) {
+    const int nblk = args.ne10/32;
+    const int row  = gid / nblk;
+    if (row >= args.ne11*args.ne12) {
+        return;
+    }
+    const int b   = gid % nblk;
+    const int i11 = row % args.ne11;
+    const int i12 = row / args.ne11;
+
+    device const float4 * x = (device const float4 *)(src1 + i12*args.nb12 + i11*args.nb11) + 8*b;
+
+    float4 v[8];
+    float amax = 0.0f;
+    FOR_UNROLL (short i = 0; i < 8; ++i) {
+        v[i] = x[i];
+        amax = max(amax, max(max(fabs(v[i].x), fabs(v[i].y)), max(fabs(v[i].z), fabs(v[i].w))));
+    }
+    const float d  = amax/127.0f;
+    const float id = d > 0.0f ? 1.0f/d : 0.0f;
+
+    device char4 * q = (device char4 *)(dq + (int64_t) row*args.ne10) + 8*b;
+    FOR_UNROLL (short i = 0; i < 8; ++i) {
+        q[i] = char4(rint(v[i]*id));
+    }
+    ds[args.tr ? ((int64_t) b*args.ne11*args.ne12 + row) : ((int64_t) row*nblk + b)] = d;
+}
+
+// GLU = true: fused gate+up+swiglu. src0 = gate, src0b = up (same layout); each tile stages NR0/2 gate rows
+// followed by the same NR0/2 up rows against one activation tile, and the store writes silu(g)*u
+template<short NR0, short NR1, short SUB, bool GLU>
+kernel void kernel_mul_mm_id_tensor_i8(
+        constant ggml_metal_kargs_mul_mm_id & args,
+        device const char * src0,
+        device const char * src1,   // unused (activations come from dq/ds)
+        device const char * htpe,
+        device const char * hids,
+        device       char * dst,
+        device const char * dq,
+        device const float * ds,
+        device const char * src0b,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    (void) src1;
+    constexpr short NT   = 128;
+    constexpr short NK   = 32;
+    constexpr short NSUB = NR1/SUB;
+    constexpr int   SZA  = NR0*NK;          // bytes
+    constexpr int   SZB  = NR1*NK;          // bytes
+    constexpr int   SZS  = (NR0 + NR1)*4;   // scale bytes
+    constexpr int   SZBUF = SZA + SZB + SZS;
+    constexpr short RPT_A = NR0 > NT ? NR0/NT : 1;  // weight rows per thread
+    constexpr short TPR_A = NR0 > NT ? 1 : NT/NR0;  // threads per weight row
+    constexpr short BPT_A = NK/TPR_A;               // bytes per thread of A (per row)
+    constexpr short TPR_B = NT/NR1;         // threads per entry
+    constexpr short BPT_B = NK/TPR_B;       // bytes per thread of B
+    static_assert(NSUB >= 1 && NSUB <= 4 && NSUB*SUB == NR1, "sub tiles");
+    static_assert(BPT_A == 16 || BPT_A == 8 || BPT_A == 32, "A split");
+    static_assert(BPT_B == 4 || BPT_B == 8 || BPT_B == 16, "B split");
+
+    constexpr short NRO = GLU ? NR0/2 : NR0;  // output rows per tile
+
+    const int tile = tgpig.x;
+    const int r0   = tgpig.y*NRO;
+
+    device const uint32_t * tpe = (device const uint32_t *) htpe;
+    device const int32_t  * ids = (device const int32_t  *) hids;
+
+    if (tile >= (int) tpe[0]) {
+        return;
+    }
+
+    const int   im  = tpe[1 + 3*tile];
+    const int   idb = tpe[1 + 3*tile + 1];
+    const short nr1 = (short) min((uint32_t) NR1, tpe[1 + 3*tile + 2]);
+    const short nr0 = (short) min((int) NRO, args.ne0 - r0);
+    const int   nblk = args.ne00/NK;
+
+    // A source: row tiitg/TPR_A, byte offset BPT_A*(tiitg%TPR_A) within the 32 qs of each block
+    const short ar  = tiitg/TPR_A;   // first row; row ar + NT*j for j < RPT_A
+    const short ap  = tiitg%TPR_A;
+    device const block_q8_0 * xa[RPT_A];
+    FOR_UNROLL (short j = 0; j < RPT_A; ++j) {
+        const short r   = ar + NT*j;
+        const bool  hi  = GLU && r >= NRO;
+        const short rr  = hi ? r - NRO : r;
+        const short alr = rr < nr0 ? rr : nr0 - 1;
+        xa[j] = (device const block_q8_0 *)((hi ? src0b : src0) + args.nb01*(r0 + alr) + im*args.nb02);
+    }
+
+    // B source: entry tiitg/TPR_B, byte offset BPT_B*(tiitg%TPR_B)
+    const short br  = tiitg/TPR_B;
+    const short bp  = tiitg%TPR_B;
+    int brow = -1;
+    if (br < nr1) {
+        const int id  = ids[idb + br];
+        const int i11 = (id % args.ne20) % args.ne11;
+        const int i12 = (id / args.ne20);
+        brow = i12*args.ne11 + i11;
+    }
+    device const char  * yq = brow >= 0 ? dq + (int64_t) brow*args.ne00 + BPT_B*bp : nullptr;
+    device const float * ys = brow >= 0 ? ds + (int64_t) brow*nblk : nullptr;
+
+    // register prefetch
+    ushort pa[RPT_A][BPT_A/2];
+    half   pd[RPT_A];
+    uint   pb[BPT_B/4];
+    float  ps = 0.0f;
+
+#define I8_FETCH(kb) { \
+        FOR_UNROLL (short j = 0; j < RPT_A; ++j) { \
+            device const block_q8_0 * xb = xa[j] + (kb); \
+            device const ushort * q = (device const ushort *)(xb->qs) + (BPT_A/2)*ap; \
+            FOR_UNROLL (short i = 0; i < BPT_A/2; ++i) pa[j][i] = q[i]; \
+            pd[j] = xb->d; \
+        } \
+        if (yq) { \
+            device const uint * u = (device const uint *)(yq + (int64_t)(kb)*NK); \
+            FOR_UNROLL (short i = 0; i < BPT_B/4; ++i) pb[i] = u[i]; \
+            ps = ys[(kb)]; \
+        } else { \
+            FOR_UNROLL (short i = 0; i < BPT_B/4; ++i) pb[i] = 0; \
+            ps = 0.0f; \
+        } \
+    }
+
+#define I8_STORE(buf) { \
+        threadgroup char  * a_ = shmem + (buf)*SZBUF; \
+        threadgroup char  * b_ = a_ + SZA; \
+        threadgroup float * s_ = (threadgroup float *)(b_ + SZB); \
+        FOR_UNROLL (short j = 0; j < RPT_A; ++j) { \
+            threadgroup ushort * a2 = (threadgroup ushort *)(a_ + (ar + NT*j)*NK + BPT_A*ap); \
+            FOR_UNROLL (short i = 0; i < BPT_A/2; ++i) a2[i] = pa[j][i]; \
+            if (ap == 0) s_[ar + NT*j] = (float) pd[j]; \
+        } \
+        threadgroup uint * b4 = (threadgroup uint *)(b_ + br*NK + BPT_B*bp); \
+        FOR_UNROLL (short i = 0; i < BPT_B/4; ++i) b4[i] = pb[i]; \
+        if (bp == 0) s_[NR0 + br] = ps; \
+    }
+
+    using tA_t = tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline>;
+    using tB_t = tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline>;
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(SUB, NR0, NK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
+        execution_simdgroups<4>> mm;
+
+    auto cI  = mm.template get_destination_cooperative_tensor<tB_t, tA_t, int32_t>();
+    auto cF0 = mm.template get_destination_cooperative_tensor<tB_t, tA_t, float>();
+    auto cF1 = mm.template get_destination_cooperative_tensor<tB_t, tA_t, float>();
+    auto cF2 = mm.template get_destination_cooperative_tensor<tB_t, tA_t, float>();
+    auto cF3 = mm.template get_destination_cooperative_tensor<tB_t, tA_t, float>();
+
+    FOR_UNROLL (uint16_t i = 0; i < cF0.get_capacity(); ++i) {
+        cF0[i] = 0.0f; cF1[i] = 0.0f; cF2[i] = 0.0f; cF3[i] = 0.0f;
+    }
+
+#define I8_RUN(q, cF) { \
+        tB_t tB((threadgroup int8_t *)(b_ + (q)*SUB*NK), dextents<int32_t, 2>(NK, SUB)); \
+        mm.run(tB, tA, cI); \
+        FOR_UNROLL (uint16_t i = 0; i < cI.get_capacity(); ++i) { \
+            if (cI.is_valid_element(i)) { \
+                const auto ix = cI.get_multidimensional_index(i); \
+                cF[i] += (float) cI[i] * (s_[ix[0]] * s_[NR0 + (q)*SUB + ix[1]]); \
+            } \
+        } \
+    }
+
+    I8_FETCH(0);
+    I8_STORE(0);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int kb = 0; kb < nblk; ++kb) {
+        const short cur = kb & 1;
+
+        if (kb + 1 < nblk) {
+            I8_FETCH(kb + 1);
+        }
+
+        threadgroup char  * a_ = shmem + cur*SZBUF;
+        threadgroup char  * b_ = a_ + SZA;
+        threadgroup float * s_ = (threadgroup float *)(b_ + SZB);
+
+        tA_t tA((threadgroup int8_t *) a_, dextents<int32_t, 2>(NK, NR0));
+
+        I8_RUN(0, cF0);
+        if (NSUB > 1 && nr1 > 1*SUB) I8_RUN(1, cF1);
+        if (NSUB > 2 && nr1 > 2*SUB) I8_RUN(2, cF2);
+        if (NSUB > 3 && nr1 > 3*SUB) I8_RUN(3, cF3);
+
+        if (kb + 1 < nblk) {
+            I8_STORE(cur ^ 1);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+#undef I8_FETCH
+#undef I8_STORE
+#undef I8_RUN
+
+    threadgroup float * sc = (threadgroup float *)(shmem);
+
+    {
+        auto tC = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sc, dextents<int32_t, 2>(NR0, SUB));
+        cF0.store(tC);
+    }
+    if (NSUB > 1 && nr1 > 1*SUB) {
+        auto tC = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sc + 1*SUB*NR0, dextents<int32_t, 2>(NR0, SUB));
+        cF1.store(tC);
+    }
+    if (NSUB > 2 && nr1 > 2*SUB) {
+        auto tC = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sc + 2*SUB*NR0, dextents<int32_t, 2>(NR0, SUB));
+        cF2.store(tC);
+    }
+    if (NSUB > 3 && nr1 > 3*SUB) {
+        auto tC = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sc + 3*SUB*NR0, dextents<int32_t, 2>(NR0, SUB));
+        cF3.store(tC);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (short j = sgitg; j < nr1; j += 4) {
+        const int id = ids[idb + j];
+
+        const short ide = id % args.ne20;
+        const int   idt = id / args.ne20;
+
+        device float  * D  = (device float  *) dst + r0 + (uint64_t) ide*args.ne0 + (uint64_t) idt*args.ne1*args.ne0;
+        device float4 * D4 = (device float4 *) D;
+
+        threadgroup float  * C  = sc + j*NR0;
+        threadgroup float4 * C4 = (threadgroup float4 *) C;
+
+        if (GLU) {
+            threadgroup float4 * U4 = (threadgroup float4 *) (C + NRO);
+            int i = tiisg;
+            for (; i < nr0/4; i += 32) {
+                const float4 g = *(C4 + i);
+                *(D4 + i) = (g / (1.0f + exp(-g))) * *(U4 + i);
+            }
+            i = (4*(nr0/4)) + tiisg;
+            for (; i < nr0; i += 32) {
+                const float g = *(C + i);
+                *(D + i) = (g / (1.0f + exp(-g))) * *(C + NRO + i);
+            }
+            continue;
+        }
+
+        int i = tiisg;
+        for (; i < nr0/4; i += 32) {
+            *(D4 + i) = *(C4 + i);
+        }
+
+        i = (4*(nr0/4)) + tiisg;
+        for (; i < nr0; i += 32) {
+            *(D + i) = *(C + i);
+        }
+    }
+}
+
+#define I8_INST(R0, R1, SB, G, SFX) \
+template [[host_name("kernel_mul_mm_id_tensor_i8_r" #R0 "_t" #R1 "_s" #SB SFX)]] kernel void kernel_mul_mm_id_tensor_i8<R0, R1, SB, G>( \
+    constant ggml_metal_kargs_mul_mm_id &, device const char *, device const char *, device const char *, device const char *, device char *, \
+    device const char *, device const float *, device const char *, threadgroup char *, uint3, ushort, ushort, ushort);
+
+I8_INST(128, 32, 16, false, "")
+I8_INST(64,  32, 16, false, "")
+I8_INST(128, 32, 16, true,  "_glu")
+I8_INST(64,  32, 16, true,  "_glu")
+
+
+// dense W8A8: q8_0 weights staged as int8 (+ per-block scales) in threadgroup memory, KS values of K per barrier,
+// activations pre-quantized by kernel_mmid_quant_q8 (int8 [N][K], scales [K/32][N]) read straight from device,
+// int8 x int8 -> int32 matmul2d per 32-wide block, rescaled into a float accumulator
+template<short NR0, short NR1, short KS>
+kernel void kernel_mul_mm_tensor_i8(
+        constant ggml_metal_kargs_mul_mm & args,
+        device const char  * src0,
+        device const char  * src1,
+        device       char  * dst,
+        device const char  * dq,
+        device const float * ds,
+        threadgroup  char  * shmem [[threadgroup(0)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]]) {
+    (void) src1;
+    constexpr short NT  = 128;
+    constexpr short NB  = KS/32;            // blocks per stage
+    constexpr short NITM = NR0*NB;          // (row, block) items
+    constexpr short NIT  = NITM >= NT ? NITM/NT : 1; // items per thread (threads past NITM idle when NITM < NT)
+    static_assert(NITM < NT || NIT*NT == NITM, "A split");
+
+    const int K = args.ne00;
+    const int M = args.ne0;
+    const int N = args.ne1;
+
+    const int ra = tgpig.y*NR0;   // weight rows
+    const int rb = tgpig.x*NR1;   // tokens
+
+    threadgroup int8_t * sa = (threadgroup int8_t *) shmem;                // [NR0][KS]
+    threadgroup float  * ss = (threadgroup float *)(shmem + NR0*KS);       // [NB][NR0]
+
+    const int tileN = min((int) NR1, N - rb);
+
+    using tA_t = tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline>;
+    using tB_t = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>;
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(NR1, NR0, 32, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
+        execution_simdgroups<4>> mm;
+
+    auto cI = mm.template get_destination_cooperative_tensor<tB_t, tA_t, int32_t>();
+    auto cF = mm.template get_destination_cooperative_tensor<tB_t, tA_t, float>();
+
+    constexpr int CAP = (NR0*NR1)/NT;
+    ushort er[CAP];   // weight row within the tile
+    ushort et[CAP];   // token within the tile (the scale rows are padded by NR1, so no clamp)
+    FOR_UNROLL (short i = 0; i < CAP; ++i) {
+        const auto ix = cI.get_multidimensional_index(i);
+        er[i] = ix[0];
+        et[i] = ix[1];
+        cF[i] = 0.0f;
+    }
+
+    // per-thread A items: (row, block) = (it / NB, it % NB), it = tiitg + NT*j
+    device const block_q8_0 * xa[NIT];
+    short ar[NIT], ab[NIT];
+    bool  av[NIT];
+    FOR_UNROLL (short j = 0; j < NIT; ++j) {
+        const short it = tiitg + NT*j;
+        ar[j] = it / NB;
+        ab[j] = it % NB;
+        av[j] = ra + ar[j] < M;
+        if (it >= NITM) { ar[j] = -1; }
+        xa[j] = (device const block_q8_0 *)(src0 + args.nb01*(av[j] ? ra + ar[j] : 0));
+    }
+
+    for (int k0 = 0; k0 < K; k0 += KS) {
+        FOR_UNROLL (short j = 0; j < NIT; ++j) {
+            if (NITM < NT && ar[j] < 0) continue;
+            threadgroup ushort * d2 = (threadgroup ushort *)(sa + ar[j]*KS + 32*ab[j]);
+            if (av[j]) {
+                device const block_q8_0 * xb = xa[j] + k0/32 + ab[j];
+                device const ushort * q = (device const ushort *) xb->qs;
+                FOR_UNROLL (short i = 0; i < 16; ++i) d2[i] = q[i];
+                ss[ab[j]*NR0 + ar[j]] = (float) xb->d;
+            } else {
+                FOR_UNROLL (short i = 0; i < 16; ++i) d2[i] = 0;
+                ss[ab[j]*NR0 + ar[j]] = 0.0f;
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        FOR_UNROLL (short b = 0; b < NB; ++b) {
+            const int kb = k0/32 + b;
+
+            tA_t tA(sa + 32*b, dextents<int32_t, 2>(32, NR0), array<int, 2>({1, KS}));
+            tB_t tB((device int8_t *)(dq + (int64_t) rb*K + 32*kb), dextents<int32_t, 2>(32, tileN), array<int, 2>({1, K}));
+
+            mm.run(tB, tA, cI);
+
+            device const float * da = ds + (int64_t) kb*N + rb;
+            threadgroup const float * dw = ss + b*NR0;
+            FOR_UNROLL (short i = 0; i < CAP; ++i) {
+                cF[i] += (float) cI[i] * (dw[er[i]]*da[et[i]]);
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const int tileM = min((int) NR0, M - ra);
+
+    device float * dstTile = (device float *) dst + (uint64_t) rb*M + ra;
+    auto tD = tensor(dstTile, dextents<int32_t, 2>(tileM, tileN), array<int, 2>({1, M}));
+    cF.store(tD);
+}
+
+#define I8D_INST(R0, R1, KS) \
+template [[host_name("kernel_mul_mm_tensor_i8_r" #R0 "_t" #R1 "_k" #KS)]] kernel void kernel_mul_mm_tensor_i8<R0, R1, KS>( \
+    constant ggml_metal_kargs_mul_mm &, device const char *, device const char *, device char *, device const char *, device const float *, \
+    threadgroup char *, uint3, ushort);
+
+I8D_INST(32,  64,  64)
+I8D_INST(32,  128, 64)
+I8D_INST(64,  64,  64)
 
 #endif // GGML_METAL_HAS_TENSOR

@@ -7279,6 +7279,54 @@ struct test_mul_mat_id_shared : public test_case {
     }
 };
 
+// MoE gate + up + swiglu: swiglu_split(mul_mat_id(gate), mul_mat_id(up)), fused into one GEMM by some backends
+struct test_moe_gate_up : public test_case {
+    const ggml_type type;
+    const int64_t k;       // n_embd
+    const int64_t m;       // n_ff
+    const int n_mats;
+    const int n_used;
+    const int64_t n;       // tokens
+    const bool b;          // broadcast activations over the used experts
+    const bool swap;       // build up before gate
+
+    std::string vars() override { return VARS_TO_STR8(type, k, m, n_mats, n_used, n, b, swap); }
+    std::string op_desc(ggml_tensor *) override { return "MOE_GATE_UP"; }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+    uint64_t op_flops(ggml_tensor *) override { return 2 * 2 * m * k * n * n_used; }
+
+    test_moe_gate_up(ggml_type type, int64_t k, int64_t m, int n_mats, int n_used, int64_t n, bool b, bool swap = false)
+        : type(type), k(k), m(m), n_mats(n_mats), n_used(n_used), n(n), b(b), swap(swap) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
+        ggml_set_name(ids, "ids");
+        if (n_used != n_mats) {
+            ids = ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], 0);
+        }
+        ggml_tensor * x    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, b ? 1 : n_used, n);
+        ggml_tensor * gate = ggml_new_tensor_3d(ctx, type, k, m, n_mats);
+        ggml_tensor * up   = ggml_new_tensor_3d(ctx, type, k, m, n_mats);
+        ggml_tensor * g = nullptr;
+        ggml_tensor * u = nullptr;
+        if (swap) {
+            u = ggml_mul_mat_id(ctx, up,   x, ids);
+            g = ggml_mul_mat_id(ctx, gate, x, ids);
+        } else {
+            g = ggml_mul_mat_id(ctx, gate, x, ids);
+            u = ggml_mul_mat_id(ctx, up,   x, ids);
+        }
+        ggml_tensor * out = ggml_swiglu_split(ctx, g, u);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, n_mats);
+    }
+};
+
 // GGML_OP_OUT_PROD
 struct test_out_prod : public test_case {
     const ggml_type type_a;
@@ -14438,6 +14486,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_id_shared(type, n));
         }
     }
+    for (ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_MXFP4, GGML_TYPE_BF16 }) {
+        test_cases.emplace_back(new test_moe_gate_up(type, 512, 96, 16, 4, 200, true));
+    }
+    for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_F16 }) {
+        for (int64_t n : { 1, 8, 32, 64, 200, 512 }) {
+            test_cases.emplace_back(new test_moe_gate_up(type, 512, 128, 16, 4, n, true));
+            test_cases.emplace_back(new test_moe_gate_up(type, 256,  96, 32, 8, n, false));
+        }
+        test_cases.emplace_back(new test_moe_gate_up(type, 512, 128, 16, 4, 200, true, true));
+        test_cases.emplace_back(new test_moe_gate_up(type, 2048, 512, 256, 8, 512, true));
+    }
 
     // gpt-oss issue with Vulkan mmq_id
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 32, 2, false, 2880, 32, 2880));
@@ -15963,6 +16022,36 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // Qwen4-35B-A3B Q8_0 prefill shapes (M5 tuning); select with -p 'n_mats=256' or -p 'k=8192'
+    for (int nt : {512, 2048}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 256, 8, true,  512,  nt, 2048)); // gate/up
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 256, 8, false, 2048, nt, 512));  // down
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 12288, nt, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048,  nt, 4096, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 260,   nt, 8192, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192,  nt, 256,  {1, 1}, {1, 1}));
+    }
+    // small token counts for the W8A8 threshold
+    for (int nt : {16, 32, 64, 128, 256}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 12288, nt, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048,  nt, 4096, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 256, 8, true, 512, nt, 2048));
+    }
+    // f16-activation variants of the dense shapes
+    for (int nt : {512, 2048}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F16, 12288, nt, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F16, 2048,  nt, 4096, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F16, 260,   nt, 8192, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F16, 8192,  nt, 256,  {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F16, 256, 8, true,  512,  nt, 2048));
+    }
+    // balanced batched-expert equivalents (256 experts x 64 or 16 tokens)
+    for (int nt : {16, 64}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 512,  nt, 2048, {256, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048, nt, 512,  {256, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16,  GGML_TYPE_F32, 512,  nt, 2048, {256, 1}, {1, 1}));
+    }
 
     test_cases.emplace_back(new test_timestep_embedding());
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));
