@@ -3609,7 +3609,10 @@ static int ggml_metal_op_flash_attn_ext_n_kv_max_sparse(const ggml_tensor * op) 
         static const float r = getenv("GGML_METAL_FA_SPARSE_RATIO") ? atof(getenv("GGML_METAL_FA_SPARSE_RATIO")) : 0.1f;
         const int64_t n_kv = op->src[1]->ne[1];
         if (getenv("GGML_METAL_FA_DEBUG")) {
-            fprintf(stderr, "FA sparse check: nq=%lld n_kv=%lld n_kv_max=%d -> %s\n", (long long) op->src[0]->ne[1], (long long) n_kv, n_kv_max,
+            fprintf(stderr, "FA sparse check: nq=%lld n_kv=%lld n_kv_max=%d mask=[%lld,%lld,%lld,%lld] q=[%lld,%lld,%lld] k=[%lld,%lld,%lld] -> %s\n", (long long) op->src[0]->ne[1], (long long) n_kv, n_kv_max,
+                (long long) op->src[3]->ne[0], (long long) op->src[3]->ne[1], (long long) op->src[3]->ne[2], (long long) op->src[3]->ne[3],
+                (long long) op->src[0]->ne[0], (long long) op->src[0]->ne[1], (long long) op->src[0]->ne[2],
+                (long long) op->src[1]->ne[0], (long long) op->src[1]->ne[1], (long long) op->src[1]->ne[2],
                 (op->src[0]->ne[1] > 8 && (float) n_kv_max >= r*(float) n_kv) ? "dense" : "sparse");
         }
         if (op->src[0]->ne[1] > 8 && (float) n_kv_max >= r*(float) n_kv) {
@@ -4451,7 +4454,8 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_set_buffer  (enc, bid_src3, 1);
             ggml_metal_encoder_set_buffer  (enc, bid_idx,  2);
 
-            int nth = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline0), 256);
+            // one threadgroup per mask row: few long rows (decode at long context) want the widest threadgroup
+            int nth = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline0), ne31*ne32*ne33 <= 64 ? 1024 : 256);
             nth = std::max(32, (nth/32)*32);
 
             ggml_metal_encoder_dispatch_threadgroups(enc, ne31, ne32, ne33, nth, 1, 1);

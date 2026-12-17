@@ -37,7 +37,8 @@ static void gmp_dump(void) {
     for (int i = 0; i < gmp_n; ++i) { int m = i; for (int j = i+1; j < gmp_n; ++j) if (gmp_tab[j].t > gmp_tab[m].t) m = j;
         if (m != i) { __typeof__(gmp_tab[0]) tmp = gmp_tab[i]; gmp_tab[i] = gmp_tab[m]; gmp_tab[m] = tmp; } }
     fprintf(stderr, "\n==== GGML_METAL_PROF total GPU %.1f ms ====\n", tot*1e3);
-    for (int i = 0; i < gmp_n && i < 60; ++i)
+    const int gmp_top = getenv("GGML_METAL_PROF_N") ? atoi(getenv("GGML_METAL_PROF_N")) : 60;
+    for (int i = 0; i < gmp_n && i < gmp_top; ++i)
         fprintf(stderr, "%7.1f ms %5.1f%% n=%6d  %s\n", gmp_tab[i].t*1e3, 100*gmp_tab[i].t/tot, gmp_tab[i].n, gmp_tab[i].key);
 }
 static void gmp_add(const char * key, double t) {

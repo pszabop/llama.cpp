@@ -256,6 +256,9 @@ kernel void kernel_flash_attn_ext_blk(
 // compress the finite entries of each KQ mask row into a list of KV indices (ascending order),
 // padded with -1 up to n_kv_max_padded (a multiple of OP_FLASH_ATTN_EXT_VEC_NCPSG)
 // one threadgroup per mask row; the mask remains the single source of truth for the values
+// the row is scanned in chunks of ntg.x*E entries: each thread reads E consecutive entries (the threadgroup reads the
+// chunk contiguously), and a threadgroup prefix scan of the per-thread counts places the positions; a single
+// threadgroup scanning a long row (decode at long context) is bound by these reads, so they must be coalesced
 kernel void kernel_flash_attn_ext_vec_idx(
         constant ggml_metal_kargs_flash_attn_ext_vec_idx & args,
         device const half * mask,
@@ -264,7 +267,7 @@ kernel void kernel_flash_attn_ext_vec_idx(
         ushort  tiitg[[thread_index_in_threadgroup]],
         ushort3 ntg[[threads_per_threadgroup]]) {
     constexpr short NW = N_SIMDWIDTH;
-    constexpr short NLOCAL = 32; // max finite positions kept in registers per thread
+    constexpr int   E  = 32; // mask entries per thread per chunk
 
     const int i1 = tgpig[0];
     const int i2 = tgpig[1];
@@ -273,87 +276,79 @@ kernel void kernel_flash_attn_ext_vec_idx(
     device const half * pm  = (device const half *) ((device const char *) mask + i1*args.nb31 + i2*args.nb32 + i3*args.nb33);
     device int * pidx = idx + (((int64_t)i3*args.ne32 + i2)*args.ne31 + i1)*args.n_kv_max_padded;
 
-    const int n  = args.ne30;
-    const int q  = n/ntg.x;
-    const int r  = n%ntg.x;
-
-    // each thread handles a contiguous slice of the mask row
-    const int r0 = q*tiitg + min((int) tiitg, r);
-    const int r1 = r0 + q + (tiitg < r ? 1 : 0);
-
-    // count the finite entries in the slice and keep their positions in registers (single mask read)
-    int cnt = 0;  // total finite entries in the slice
-    int nloc = 0; // finite entries kept in registers
-    int local[NLOCAL];
-    for (int i = r0; i < r1; ++i) {
-        if (isfinite((float) pm[i])) {
-            if (nloc < NLOCAL) {
-                local[nloc] = i;
-                nloc++;
-            }
-            cnt++;
-        }
-    }
+    const int n   = args.ne30;
+    const int nth = ntg.x;
+    const int nsg = nth/NW;
 
     const short sgitg = tiitg/NW;
     const short tiisg = tiitg%NW;
 
-    threadgroup int tcount[8];
+    // half4 loads when the row is 8-byte aligned
+    const bool vec4 = (((ulong) pm) & 7) == 0;
 
-    // simd_sum is a collective: all lanes must evaluate it
-    const int sg_sum = simd_sum(cnt);
-    if (tiisg == 0) {
-        tcount[sgitg] = sg_sum;
-    }
+    threadgroup int tcount[32];
 
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int run = 0; // finite entries found so far (uniform across the threadgroup)
 
-    int total = 0;
-    for (short s = 0; s < ntg.x/NW; ++s) {
-        total += tcount[s];
-    }
+    for (int c0 = 0; c0 < n && run < args.n_kv_max; c0 += nth*E) {
+        const int e0 = c0 + tiitg*E;
 
-    // base offset of this thread's slice in the output list (exclusive scan within the simdgroup)
-    int sg_base = 0;
-    for (short s = 0; s < sgitg; ++s) {
-        sg_base += tcount[s];
-    }
-
-    // exclusive prefix scan of the per-thread counts within the simdgroup
-    int incl = cnt;
-    for (int d = 1; d < NW; d <<= 1) {
-        const int v = simd_shuffle_up(incl, d);
-        if (tiisg >= d) {
-            incl += v;
-        }
-    }
-    const int base = sg_base + (incl - cnt);
-
-    // write the finite positions in order; if the hint is violated, keep only the first n_kv_max entries
-    int j = 0;
-    for (; j < nloc && base + j < args.n_kv_max; ++j) {
-        pidx[base + j] = local[j];
-    }
-
-    // a dense mask may have more than NLOCAL finite entries in a slice; re-read the mask to write the rest
-    if (cnt > nloc && base + nloc < args.n_kv_max) {
-        int j2 = 0;
-        for (int i = r0; i < r1; ++i) {
-            if (isfinite((float) pm[i])) {
-                if (j2 >= nloc) {
-                    pidx[base + j2] = i;
+        uint bits = 0;
+        if (vec4 && e0 + E <= n) {
+            device const half4 * pm4 = (device const half4 *) (pm + e0);
+            half4 v[E/4];
+            for (int k = 0; k < E/4; ++k) {
+                v[k] = pm4[k];
+            }
+            for (int k = 0; k < E/4; ++k) {
+                for (int l = 0; l < 4; ++l) {
+                    bits |= isfinite((float) v[k][l]) ? (1u << (4*k + l)) : 0u;
                 }
-                j2++;
-                if (base + j2 >= args.n_kv_max) {
-                    break;
+            }
+        } else {
+            for (int k = 0; k < E; ++k) {
+                const int i = e0 + k;
+                if (i < n && isfinite((float) pm[i])) {
+                    bits |= 1u << k;
                 }
             }
         }
+
+        const int cnt = popcount(bits);
+
+        // simd collectives: all lanes evaluate them
+        const int sg_excl = simd_prefix_exclusive_sum(cnt);
+        const int sg_tot  = simd_sum(cnt);
+        if (tiisg == 0) {
+            tcount[sgitg] = sg_tot;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        int sg_base = 0;
+        int tot     = 0;
+        for (int s = 0; s < nsg; ++s) {
+            const int v = tcount[s];
+            sg_base += s < sgitg ? v : 0;
+            tot     += v;
+        }
+
+        // tcount is overwritten in the next chunk
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // write the finite positions in order; if the hint is violated, keep only the first n_kv_max entries
+        int b = run + sg_base + sg_excl;
+        while (bits != 0 && b < args.n_kv_max) {
+            pidx[b++] = e0 + ctz(bits);
+            bits &= bits - 1;
+        }
+
+        run += tot;
     }
 
     // pad the tail of the list with -1
-    const int count = min(total, args.n_kv_max);
-    for (int i = count + tiitg; i < args.n_kv_max_padded; i += ntg.x) {
+    const int count = min(run, args.n_kv_max);
+    for (int i = count + tiitg; i < args.n_kv_max_padded; i += nth) {
         pidx[i] = -1;
     }
 }
