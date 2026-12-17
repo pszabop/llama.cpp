@@ -50,8 +50,16 @@ GGML_METAL_W8A8=1 build-m5/bin/llama-server \
   --host 127.0.0.1 --port 8082
 ```
 
-- `-fa on` is required (the sparse paths are flash-attention paths); `-ub 1024` measured best (2048 is slower at long
-  context with q8_0 KV); MTP draft 2 measured best (3 or more is slower).
+- `--spec-type draft-mtp --spec-draft-n-max 2`: MTP speculative decoding, 2 tokens ahead. Generation t/s (acceptance)
+  by draft length: off 81.2 | 1: 95.7 (77%) | **2: 97.2 (60%)** | 3: 87.7 (44%) | 4: 75.0 (34%) | 5: 64.1 (25%).
+  By prompt at 2: math 111, code 102, reasoning 93, prose 84. Turn off (`MTP=0` in the launcher) for long fiction.
+- `-ub 1024`: prompt t/s at depth 0 / 32k / 128k: ub512 2110 / 1725 / 1569, **ub1024 2286 / 1808 / 1630**,
+  ub2048 2208 / 1729 / 1542 (stock build, q8_0 KV).
+- `-ctk q8_0 -ctv q8_0`: ~3 GB less than f16 at 256k, same speed, 96/96 on a needle test at 64k-256k (f8 is refused for
+  `qwen4exp`).
+- `--cache-ram 2048`: the default 8 GiB prompt cache grows per conversation and looks like a leak.
+- `-fa on` is required (the sparse paths are flash-attention paths).
+- After each reboot: `sudo sysctl iogpu.wired_limit_mb=56320` (the Q8_0 body has to be wired on the GPU).
 - Keep big files out of the page cache while serving: the weights are mmap'd, and evicting them shows up as a uniformly
   slower GPU (~20%).
 
