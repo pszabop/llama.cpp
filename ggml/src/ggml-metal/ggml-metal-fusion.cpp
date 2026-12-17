@@ -885,6 +885,77 @@ static bool ggml_metal_fusion_check_moe_gate_up(
     return ggml_metal_op_mul_mat_id_use_mm(gate, true);
 }
 
+// GET_ROWS (k rows) -> [RESHAPE] -> LIGHTNING_INDEXER (src[1]): the indexer reads row rows[i] of the GET_ROWS source in
+// place, which skips writing and re-reading the f32 copy (the qwen4exp QSA indexer gathers every pooled key per token).
+// the gathered values are converted to half by the indexer either way, so the scores are unchanged
+static bool ggml_metal_fusion_check_get_rows_indexer(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(fusion);
+    GGML_UNUSED(mode);
+
+    const ggml_tensor * gr = nodes[0];
+    const ggml_tensor * li = nodes[1];
+
+    const ggml_tensor * k = li->src[1];
+    if (k == nullptr || !(k == gr || (k->op == GGML_OP_RESHAPE && k->src[0] == gr))) {
+        return false;
+    }
+
+    // the copy feeds only the indexer: one use of the get_rows, and one of the reshape in between
+    if (!ggml_node_has_n_uses(gf, node_idxs[idx], 1) || (gr->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return false;
+    }
+    if (k != gr) {
+        int ik = -1;
+        for (int i = node_idxs[idx] + 1; i < node_idxs[idx + 1]; ++i) {
+            if (gf->nodes[i] == k) {
+                ik = i;
+                break;
+            }
+        }
+        // a reshape is a view, which ggml_node_has_n_uses always declines: count its uses directly
+        if (ik < 0 || ggml_node_get_use_count(gf, ik) != 1 || (k->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            return false;
+        }
+    }
+
+    const ggml_tensor * src  = gr->src[0];
+    const ggml_tensor * rows = gr->src[1];
+
+    switch (src->type) {
+        case GGML_TYPE_F32:
+        case GGML_TYPE_F16:
+        case GGML_TYPE_BF16:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q8_0:
+            break;
+        default:
+            return false;
+    }
+
+    // one stream, a 1-D row list over a 2-D source whose rows are contiguous
+    if (rows->type != GGML_TYPE_I32 || rows->ne[1] != 1 || rows->ne[2] != 1 || rows->ne[3] != 1 ||
+        src->ne[2] != 1 || src->ne[3] != 1 || src->nb[0] != ggml_type_size(src->type) ||
+        gr->type != GGML_TYPE_F32 || !ggml_is_contiguous(gr)) {
+        return false;
+    }
+
+    // [DK, 1, n_kv, 1] keys, one stream of queries
+    if (k->ne[0] != src->ne[0] || k->ne[1] != 1 || k->ne[2] != rows->ne[0] || k->ne[3] != 1 || li->src[0]->ne[3] != 1) {
+        return false;
+    }
+
+    return true;
+}
+
 // ---- patterns ------------------------------------------------------------
 
 static const std::vector<ggml_op> ops_norm_mul         = { GGML_OP_NORM, GGML_OP_MUL };
@@ -937,6 +1008,7 @@ static const std::vector<ggml_op> ops_moe_reduce_8 = {
 static const std::vector<ggml_op> ops_mul_mat_add = { GGML_OP_MUL_MAT, GGML_OP_ADD };
 
 static const std::vector<ggml_op> ops_moe_gate_up = { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU };
+static const std::vector<ggml_op> ops_get_rows_indexer = { GGML_OP_GET_ROWS, GGML_OP_RESHAPE, GGML_OP_LIGHTNING_INDEXER };
 
 static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_NORM_MUL,     ops_norm_mul,         {}, false, ggml_metal_fusion_check_norm },
@@ -989,6 +1061,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_MUL_MAT_ADD, ops_mul_mat_add, {}, false, ggml_metal_fusion_check_mul_mat_add },
 
     { GGML_METAL_FUSION_MOE_GATE_UP, ops_moe_gate_up, {}, true, ggml_metal_fusion_check_moe_gate_up },
+    { GGML_METAL_FUSION_GET_ROWS_INDEXER, ops_get_rows_indexer, {}, true, ggml_metal_fusion_check_get_rows_indexer },
 };
 
 // ---- alloc deps -----------------------------------------------------------

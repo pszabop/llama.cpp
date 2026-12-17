@@ -1241,7 +1241,19 @@ int ggml_metal_op_cumsum(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+static int ggml_metal_op_try_fusion(ggml_metal_op_t ctx, int idx, ggml_metal_fusion_id id);
+static int ggml_metal_op_lightning_indexer_impl(ggml_metal_op_t ctx, ggml_tensor * op, const ggml_tensor * gr);
+
 int ggml_metal_op_get_rows(ggml_metal_op_t ctx, int idx) {
+    // GET_ROWS of the keys + LIGHTNING_INDEXER: the indexer reads the rows in place
+    if (ctx->node(idx)->op == GGML_OP_GET_ROWS) {
+        const int n_fuse = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_GET_ROWS_INDEXER);
+        if (n_fuse > 1) {
+            ggml_metal_op_lightning_indexer_impl(ctx, ctx->node(idx + n_fuse - 1), ctx->node(idx));
+            return n_fuse;
+        }
+    }
+
     ggml_tensor * op = ctx->node(idx);
 
     ggml_metal_library_t lib = ctx->lib;
@@ -1391,16 +1403,25 @@ int ggml_metal_op_diag(ggml_metal_op_t ctx, int idx) {
 }
 
 int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
-    ggml_tensor * op = ctx->node(idx);
+    return ggml_metal_op_lightning_indexer_impl(ctx, ctx->node(idx), nullptr);
+}
 
+// gr: a fused GET_ROWS that gathered the keys, read in place (row rows[i] of its source is key i), or nullptr
+static int ggml_metal_op_lightning_indexer_impl(ggml_metal_op_t ctx, ggml_tensor * op, const ggml_tensor * gr) {
     ggml_metal_encoder_t enc = ctx->enc;
 
     GGML_ASSERT(op->op == GGML_OP_LIGHTNING_INDEXER);
 
-    const ggml_tensor * q = op->src[0];
-    const ggml_tensor * k = op->src[1];
-    const ggml_tensor * w = op->src[2];
-    const ggml_tensor * m = op->src[3];
+    const ggml_tensor * q    = op->src[0];
+    const ggml_tensor * k    = gr ? gr->src[0] : op->src[1];
+    const ggml_tensor * rows = gr ? gr->src[1] : nullptr;
+    const ggml_tensor * w    = op->src[2];
+    const ggml_tensor * m    = op->src[3];
+
+    // with rows: the keys are the rows of a 2-D source, one stream
+    const int64_t n_kv = rows ? rows->ne[0] : k->ne[2];
+    const uint64_t nbk2 = rows ? k->nb[1] : k->nb[2];
+    const uint64_t nbk3 = rows ? 0        : k->nb[3];
 
     GGML_ASSERT(q->type == GGML_TYPE_F32);
     GGML_ASSERT(k->type == GGML_TYPE_F32  ||
@@ -1418,7 +1439,7 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
     GGML_ASSERT(q->ne[0] == OP_LIGHTNING_INDEXER_DK);
 
     ggml_metal_kargs_lightning_indexer args = {
-        /*.n_kv      =*/ (int32_t) k->ne[2],
+        /*.n_kv      =*/ (int32_t) n_kv,
         /*.n_batch   =*/ (int32_t) q->ne[2],
         /*.mask_ne3  =*/ (int32_t) m->ne[3],
         /*.nb1       =*/ op->nb[1],
@@ -1426,8 +1447,8 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
         /*.nbq1      =*/ q->nb[1],
         /*.nbq2      =*/ q->nb[2],
         /*.nbq3      =*/ q->nb[3],
-        /*.nbk2      =*/ k->nb[2],
-        /*.nbk3      =*/ k->nb[3],
+        /*.nbk2      =*/ nbk2,
+        /*.nbk3      =*/ nbk3,
         /*.nbw1      =*/ w->nb[1],
         /*.nbw3      =*/ w->nb[3],
         /*.nbm1      =*/ m->nb[1],
@@ -1439,16 +1460,17 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(w),  3);
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(m),  4);
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op), 5);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(rows ? rows : k), 6);
 
     const int nsg   = OP_LIGHTNING_INDEXER_NSG;
     const int nkptg = OP_LIGHTNING_INDEXER_NKPSG*nsg;
     const int nbptg = OP_LIGHTNING_INDEXER_NBPTG;
 
-    auto pipeline = ggml_metal_library_get_pipeline_lightning_indexer(ctx->lib, op);
+    auto pipeline = ggml_metal_library_get_pipeline_lightning_indexer(ctx->lib, op, k->type, rows != nullptr);
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
     ggml_metal_encoder_dispatch_threadgroups(enc,
-            (k->ne[2] + nkptg - 1)/nkptg,
+            (n_kv + nkptg - 1)/nkptg,
             (q->ne[2] + nbptg - 1)/nbptg,
             q->ne[3], 32, nsg, 1);
 

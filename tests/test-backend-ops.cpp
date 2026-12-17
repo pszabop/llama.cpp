@@ -11482,6 +11482,105 @@ struct test_lightning_indexer : public test_case {
     }
 };
 
+// GGML_OP_TOP_K with the values of a sparse-attention indexer: distinct, positive and within one or two binades,
+// so the high radix digits of most values coincide (the plain test spreads 0..n-1 over many binades)
+struct test_top_k_narrow : public test_top_k {
+    test_top_k_narrow(std::array<int64_t, 4> ne, int k) : test_top_k(GGML_TYPE_F32, ne, k, false) {}
+
+    std::string vars() override {
+        return test_top_k::vars() + ",narrow=1";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::default_random_engine rng(1234);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            for (int64_t r = 0; r < ggml_nrows(t); r++) {
+                std::vector<float> data(t->ne[0]);
+                for (int64_t i = 0; i < t->ne[0]; i++) {
+                    data[i] = (float) ((1 << 20) + i); // integers (the harness checks integrality), one binade
+                }
+                std::shuffle(data.begin(), data.end(), rng);
+                ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(float));
+            }
+        }
+    }
+};
+
+// GET_ROWS of pooled keys (the second half of each cache row) -> LIGHTNING_INDEXER, as in the qwen4exp QSA indexer;
+// backends may fuse the two and read the rows in place
+struct test_get_rows_indexer : public test_case {
+    const ggml_type type_K;
+    const int64_t   n_rows; // cache rows
+    const int64_t   n_pool; // gathered rows (keys)
+    const int64_t   nh;     // indexer heads
+    const int64_t   nb;     // queries
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GET_ROWS_INDEXER";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR5(type_K, n_rows, n_pool, nh, nb);
+    }
+
+    double max_nmse_err() override {
+        return 1e-6;
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_get_rows_indexer(ggml_type type_K = GGML_TYPE_Q8_0, int64_t n_rows = 1024, int64_t n_pool = 256, int64_t nh = 4, int64_t nb = 1)
+        : type_K(type_K), n_rows(n_rows), n_pool(n_pool), nh(nh), nb(nb) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t dk = 128;
+
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, type_K, 2*dk, n_rows); // raw key | pooled key
+        ggml_set_name(cache, "cache");
+
+        ggml_tensor * pooled = ggml_view_2d(ctx, cache, dk, n_rows, cache->nb[1], ggml_row_size(type_K, dk));
+        ggml_set_name(pooled, "pooled");
+
+        ggml_tensor * rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_pool);
+        ggml_set_name(rows, "rows");
+
+        ggml_tensor * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, dk, nh, nb);
+        ggml_set_name(q, "q");
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nh, nb);
+        ggml_set_name(w, "w");
+        ggml_tensor * m = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_pool, nb);
+        ggml_set_name(m, "m");
+
+        ggml_tensor * k = ggml_get_rows(ctx, pooled, rows);
+        k = ggml_reshape_3d(ctx, k, dk, 1, n_pool);
+
+        ggml_tensor * out = ggml_lightning_indexer(ctx, q, k, w, m);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::default_random_engine rng(42);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE || t->view_src != nullptr) {
+                continue;
+            }
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int32_t> data(n_pool);
+                std::uniform_int_distribution<int32_t> dist(0, (int32_t) n_rows - 1);
+                for (auto & v : data) { v = dist(rng); }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "m") == 0) {
+                init_tensor_kq_mask(t);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_TOP_K_MASK
 struct test_top_k_mask : public test_case {
     const ggml_type type;
@@ -14994,6 +15093,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     // a selection of the indexer of sparse attention, with more ties at the threshold than slots
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {1088, 2048, 1, 1}, 512, true));
+    for (ggml_type t : {GGML_TYPE_Q8_0, GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q4_0}) {
+        test_cases.emplace_back(new test_get_rows_indexer(t, 1024,  256, 4, 1));
+        test_cases.emplace_back(new test_get_rows_indexer(t, 1024,  250, 4, 3));
+        test_cases.emplace_back(new test_get_rows_indexer(t, 4096, 1027, 4, 17));
+    }
+    for (int64_t cols : {600, 8208, 32832, 65600}) {
+        test_cases.emplace_back(new test_top_k_narrow({cols, 1, 1, 1}, 512));
+        test_cases.emplace_back(new test_top_k_narrow({cols, 3, 1, 1}, 512));
+    }
 
     for (int i = 0; i < 20; ++i) {
         for (int k : {1, 2, 3, 7, 15, 100, 500, 1023, 9999}) {
@@ -16687,6 +16795,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         }
     }
 
+    // qwen4exp QSA decode: score every pooled key (n_kv/4) of the cache
+    for (int64_t n_pool : {8208, 32832, 65600}) {
+        test_cases.emplace_back(new test_get_rows_indexer(GGML_TYPE_Q8_0, 4*n_pool, n_pool, 4, 1));
+    }
+    // qwen4exp QSA decode: one row of n_kv/4 pooled scores, top_k/4 pools
+    for (auto cols : {8208, 32832, 65600}) {
+        for (auto nrows : {1, 3}) {
+            test_cases.emplace_back(new test_top_k_narrow({cols, nrows, 1, 1}, 512));
+        }
+    }
     // qwen4exp sparse-attention indexer: nrows = n_tokens/n_stream, so tg gives nrows==1.
     // Sweep nrows to expose how much of the device a single row leaves idle.
     for (auto cols : {8192, 32768, 131072}) {

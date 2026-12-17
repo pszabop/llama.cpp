@@ -285,10 +285,20 @@ kernel void kernel_top_k_f32_i32(
         const uint hi_mask   = (shift + 8 >= 32) ? 0u : (0xFFFFFFFFu << uint(shift + 8));
         const uint prefix_hi = prefix & hi_mask;
 
+        // the values of a row often share their high digits (e.g. indexer scores within a few binades), so
+        // most lanes of a simdgroup hit the same bin: the lanes in the bin of the first active lane add
+        // their count with one atomic, the others add one by one. the counts, and so the result, are unchanged
         for (uint i = tid; i < ncols; i += ntg_x) {
             const uint key = ggml_top_k_f2ui(src0_row[i]);
-            if ((key & hi_mask) == prefix_hi) {
-                atomic_fetch_add_explicit(&histo[(key >> uint(shift)) & 0xFFu], 1u, memory_order_relaxed);
+            const uint bin = (key & hi_mask) == prefix_hi ? (key >> uint(shift)) & 0xFFu : 0xFFFFFFFFu;
+            const uint b0  = simd_broadcast_first(bin);
+            const uint n0  = simd_sum(bin == b0 ? 1u : 0u);
+            if (bin == b0) {
+                if (simd_is_first() && b0 != 0xFFFFFFFFu) {
+                    atomic_fetch_add_explicit(&histo[b0], n0, memory_order_relaxed);
+                }
+            } else if (bin != 0xFFFFFFFFu) {
+                atomic_fetch_add_explicit(&histo[bin], 1u, memory_order_relaxed);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);

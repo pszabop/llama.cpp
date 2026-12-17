@@ -879,6 +879,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
     // which is the lightning indexer with every head weight set to that scale
     ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
+    // put the query and the weights in the graph first, so that the gather of the pooled keys directly precedes the
+    // indexer: a backend can then fuse the two and read the keys in place (Metal: GET_ROWS + LIGHTNING_INDEXER)
+    ggml_build_forward_expand(gf, q);
+    ggml_build_forward_expand(gf, weights);
     ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
     cb(score, "indexer_score", il);
 

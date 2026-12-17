@@ -44,6 +44,7 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_SSM_CONV_SILU, // SSM_CONV + UNARY (silu)
     GGML_METAL_FUSION_MUL_MAT_ADD,  // MUL_MAT + ADD (residual added in the few-row MMA store)
     GGML_METAL_FUSION_MOE_GATE_UP,  // MUL_MAT_ID (gate) + MUL_MAT_ID (up) + SWIGLU in one GEMM
+    GGML_METAL_FUSION_GET_ROWS_INDEXER, // GET_ROWS of the keys + LIGHTNING_INDEXER: the indexer reads the rows in place
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp
