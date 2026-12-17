@@ -1,3 +1,71 @@
+# llama.cpp, M5 Max fork for Qwen4-35B-A3B
+
+This is a fork of [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) (based on commit `72a780e`) with Metal
+backend changes for Apple M5-class GPUs, tuned on **Qwen4-35B-A3B in Q8_0**. It is not affiliated with the upstream
+project. The upstream README follows below, unchanged.
+
+## Summary
+
+On an M5 Max (40-core GPU, 64 GB), this fork processes prompts **1.35x faster at short context and ~1.5x faster at
+32k-128k context** than upstream llama.cpp, and generates **9% faster at 128k context**. Short-context generation is
+within 1.5% of upstream. On a live `llama-server` with speculative decoding, a 240k-token document is read in 130 s
+instead of 176 s.
+
+| Qwen4-35B-A3B Q8_0, M5 Max | upstream | this fork | speedup |
+|---|---|---|---|
+| prompt processing, short context | 2520 t/s | 3413 t/s | **1.35x** |
+| prompt processing at 32k context | 1922 t/s | 2917 t/s | **1.52x** |
+| prompt processing at 128k context | 1701 t/s | 2612 t/s | **1.54x** |
+| generation, short context | 86.1 t/s | 85.0 t/s | 0.99x |
+| generation at 128k context | 71.7 t/s | 78.1 t/s | **1.09x** |
+
+GPU-bound throughput from `llama-bench` (pp2048 / tg128, ub 1024, q8_0 KV cache, flash attention), measured as summed GPU
+time per graph (mean of two alternating upstream/fork rounds, each the median of 3 repetitions). Wall-clock numbers on
+this model swing by up to +-7% between runs because a 41 GB n-gram embedding table is read from SSD; they show the same
+picture (prompt processing +19% to +41% depending on depth and run, generation within 2% at short context and +8% at
+128k).
+
+Live `llama-server` (256k context, MTP speculative decoding with 2 draft tokens), two alternating runs each:
+
+| prompt | upstream | this fork | speedup |
+|---|---|---|---|
+| 32k-token document | 1632 t/s | 2151 t/s | 1.32x |
+| 97k tokens on top of a cached 31k | 1512 t/s | 2019 t/s | 1.34x |
+| 3k-token turn in a 128k conversation | 1346 t/s | 1931 t/s | 1.43x |
+| 240k-token document | 1410 t/s (176 s) | 1918 t/s (130 s) | 1.36x |
+
+### What changed
+
+1. **INT8 prompt matmuls (W8A8, opt-in):** Q8_0 weights x int8 activations on the M5's int8 matrix units.
+2. **Fused MoE gate + up + SwiGLU** in one expert matmul.
+3. **Dense flash attention for short-context prompts**, where the sparse path's key lists cover almost everything.
+4. **Sparse attention for long prompts:** one threadgroup per token and KV head gathers each selected key once for all
+   8 query heads and uses the matrix units (~3.3x faster attention at 32k-128k).
+5. **Batched lightning indexer:** 2 tokens x 4 heads per matrix tile instead of 4 heads plus 4 rows of padding (2x).
+6. **Long-context decode:** coalesced key-list construction, the indexer reads the selected keys in place, cheaper top-k.
+
+Details, measurements and numerics for each: [docs/backend/METAL-M5-QWEN4-IMPROVEMENTS.md](docs/backend/METAL-M5-QWEN4-IMPROVEMENTS.md).
+Build, run and the environment flags: [docs/backend/METAL-M5-QWEN4.md](docs/backend/METAL-M5-QWEN4.md).
+
+### Using it
+
+Build as usual (`cmake -B build && cmake --build build -j`), then run with **`GGML_METAL_W8A8=1`** to enable the INT8
+matmuls; everything else is on by default and has an off switch.
+
+### Numerics
+
+INT8 (opt-in) changes the logits by about as much as llama.cpp's CPU and Metal backends differ from each other (KL
+divergence 0.015). The long-prompt attention kernel adds in a different order than upstream's; it is as accurate as the
+existing kernels when all are compared against a dense reference. The other changes give byte-identical output.
+
+### Scope
+
+Tested only on an M5 Max with Qwen4-35B-A3B (`qwen4exp`). The kernels are generic (other quantization types, head sizes
+128/256, an 8:1 query-to-KV head ratio for the sparse attention kernel) and fall back to upstream's code otherwise, but
+other models and other Apple GPUs were not measured.
+
+---
+
 # llama.cpp
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
